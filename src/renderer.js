@@ -1,122 +1,294 @@
-const state = { currentPath: '', homePath: '', history: [], future: [], entries: [], selected: null, view: 'list', location: 'home', searchMode: false };
+'use strict';
 const $ = (id) => document.getElementById(id);
-const icons = { folder: '▰', md: '≡', json: '{}', js: 'JS', ts: 'TS', pdf: 'PDF', png: '▧', jpg: '▧', zip: '▤', default: '·' };
-const locations = {};
+const api = window.nova;
+let status = { initialized: false, unlocked: false };
+let mode = 'create';
+let busy = false;
+let lockEpoch = 0;
+let browseState;
+let browseGeneration = 0;
+let view = 'vault';
 
-function formatSize(size) { if (size === null) return '—'; if (size < 1024) return `${size} B`; if (size < 1048576) return `${Math.round(size / 102.4) / 10} KB`; return `${Math.round(size / 104857.6) / 10} MB`; }
-function formatDate(value) { return new Intl.DateTimeFormat(undefined, { month: 'short', day: 'numeric', year: 'numeric' }).format(new Date(value)); }
-function iconFor(entry) { if (entry.kind === 'folder') return entry.name.toLowerCase().includes('vault') ? '◆' : '▰'; return icons[entry.extension] || icons.default; }
-function setToast(message) { const toast = $('toast'); toast.textContent = message; toast.classList.add('show'); setTimeout(() => toast.classList.remove('show'), 2200); }
-
-function renderBreadcrumbs() {
-  const root = document.createElement('button'); root.className = 'crumb'; root.textContent = 'Home'; root.onclick = () => openPath(state.homePath, false); $('breadcrumbs').replaceChildren(root);
-  const relative = state.currentPath.slice(state.homePath.length).split(/[\\/]/).filter(Boolean); let built = state.homePath;
-  for (const piece of relative) { built += `\\${piece}`; const sep = document.createElement('span'); sep.className = 'crumb-sep'; sep.textContent = '›'; const crumb = document.createElement('button'); crumb.className = 'crumb'; crumb.textContent = piece; const target = built; crumb.onclick = () => openPath(target, false); $('breadcrumbs').append(sep, crumb); }
+function show(id, visible) { $(id).hidden = !visible; }
+function text(id, value) { $(id).textContent = value; }
+function message(content, error = false) {
+  text('banner', content);
+  $('banner').toggleAttribute('data-error', error);
+  show('banner', Boolean(content));
+}
+function userError(error) {
+  const msg = String(error?.message ?? '').replace(/^Error invoking remote method '[^']+': (?:Error|TypeError|RangeError): /, '');
+  if (/ENOENT/.test(msg)) return 'That file or folder is no longer available.';
+  if (/EACCES|EPERM/.test(msg)) return 'This folder does not allow that action. Try another folder.';
+  if (/Unable to unlock vault/.test(msg)) return 'The passphrase didn’t unlock this vault. Check it and try again.';
+  if (/not initialized/.test(msg)) return 'Create a vault first.';
+  if (/^[A-Z][A-Z_]+:/.test(msg)) return 'The action could not be completed on this device.';
+  return msg || 'Something went wrong. Please try again.';
 }
 
-function renderFiles() {
-  const view = $('file-view'); view.innerHTML = '';
-  if (!state.entries.length) { view.innerHTML = '<div class="empty-state"><div style="font-size:28px;color:#b4c1cd">⌁</div><p>No files found in this view.</p></div>'; return; }
-  if (state.view === 'grid') { const grid = document.createElement('div'); grid.className = 'grid-mode'; state.entries.forEach((entry) => grid.append(makeCard(entry))); view.append(grid); return; }
-  const table = document.createElement('table'); table.className = 'file-table'; table.innerHTML = '<thead><tr><th style="width:48%">Name</th><th>Type</th><th>Date modified</th><th>Size</th><th></th></tr></thead>'; const body = document.createElement('tbody'); state.entries.forEach((entry) => body.append(makeRow(entry))); table.append(body); view.append(table);
+function setBusy(value) {
+  busy = value;
+  for (const button of document.querySelectorAll('button:not(#tab-vault):not(#tab-browse):not(#lock)')) button.disabled = value;
+  if (!busy && !browseState?.parent) $('browse-up').disabled = true;
 }
-function selectEntry(entry, element) { document.querySelectorAll('.selected').forEach((node) => node.classList.remove('selected')); element.classList.add('selected'); state.selected = entry; $('status-selection').textContent = `${entry.name} selected`; preview(entry); }
-function makeRow(entry) { const row = document.createElement('tr'); row.innerHTML = `<td><div class="file-name"><span class="file-icon ${entry.kind === 'folder' ? 'folder' : entry.name.toLowerCase().includes('vault') ? 'vault' : ''}">${iconFor(entry)}</span><span>${entry.name}</span></div></td><td>${entry.kind === 'folder' ? 'File folder' : (entry.extension || 'File').toUpperCase()}</td><td>${formatDate(entry.modified)}</td><td>${formatSize(entry.size)}</td><td>${entry.name.toLowerCase().includes('vault') ? '<span class="tag">SOVEREIGN</span>' : ''}</td>`; row.ondblclick = () => entry.kind === 'folder' ? openPath(entry.path) : window.nova.open(entry.path); row.onclick = () => selectEntry(entry, row); return row; }
-function makeCard(entry) { const card = document.createElement('div'); card.className = 'file-card'; card.innerHTML = `<span class="file-icon ${entry.kind === 'folder' ? 'folder' : ''}">${iconFor(entry)}</span><span class="file-name-text">${entry.name}</span><small>${entry.kind === 'folder' ? 'Folder' : formatSize(entry.size)}</small>`; card.ondblclick = () => entry.kind === 'folder' ? openPath(entry.path) : window.nova.open(entry.path); card.onclick = () => selectEntry(entry, card); return card; }
+async function action(task, errorId) {
+  if (busy) return;
+  setBusy(true);
+  message('');
+  if (errorId) show(errorId, false);
+  try { await task(); }
+  catch (error) {
+    if (errorId && !$(errorId).parentElement.closest('[hidden]')) { text(errorId, userError(error)); show(errorId, true); }
+    else message(userError(error), true);
+  } finally { setBusy(false); }
+}
+function applyState() {
+  show('loading', false);
+  show('gate-panel', !status.unlocked);
+  show('collection', status.unlocked);
+  show('backup-panel', status.unlocked);
+  show('advanced', status.unlocked);
+  $('badge').dataset.open = String(status.unlocked);
+  text('badge-text', status.unlocked ? 'Unlocked' : status.initialized ? 'Locked' : 'On this device');
+  $('hero').classList.toggle('compact', status.initialized);
+  text('vault-heading', status.unlocked ? 'Your vault.' : status.initialized ? 'Private by design.' : 'Keep it to yourself.');
+  text('hero-sub', status.unlocked ? 'Encrypted here on this device. Original files stay where they are.' :
+    'Protect copies of important files and notes with a passphrase. No account, no upload.');
+  if (status.unlocked) return;
+  $('vault-items').replaceChildren();
+  if (status.initialized) mode = 'unlock';
+  else if (mode !== 'restore') mode = 'create';
+  const isCreate = mode === 'create';
+  const isRestore = mode === 'restore';
+  text('gate-title', isCreate ? 'Create your vault' : isRestore ? 'Restore an encrypted backup' : 'Unlock your vault');
+  text('gate-help', isCreate ? 'Choose a passphrase you can remember. Try four unrelated words or a password manager.' :
+    isRestore ? 'Enter the original passphrase, then choose your .novavault backup file. Existing vaults are never replaced.' :
+    'Enter your passphrase to see your protected files and notes.');
+  text('pass-label', isRestore ? 'Original passphrase' : 'Passphrase');
+  text('pass-hint', isCreate ? 'At least 12 characters. A lost passphrase cannot be reset.' :
+    'There’s no passphrase reset. Keep your passphrase somewhere safe.');
+  text('gate-submit', isCreate ? 'Create vault' : isRestore ? 'Choose backup file' : 'Unlock vault');
+  show('confirm-wrap', isCreate);
+  $('confirm').required = isCreate;
+  $('passphrase').autocomplete = isCreate ? 'new-password' : 'current-password';
+  show('restore-mode', !status.initialized);
+  text('restore-mode', isRestore ? 'Back to setup' : 'Restore a backup');
+}
+function clearNote() {
+  if ($('note-dialog').open) $('note-dialog').close();
+  $('note-form').reset();
+  text('note-reader', '');
+  show('note-error', false);
+}
+function clearPrivateSurface() {
+  ++lockEpoch;
+  clearNote();
+  $('gate-form').reset();
+  $('vault-items').replaceChildren();
+  status.unlocked = false;
+  applyState();
+}
 
-async function preview(entry) { const panel = document.querySelector('.runtime-panel'); if (!entry) return; if (entry.kind === 'folder') { setToast(`${entry.name} · folder selected`); return; } try { const result = await window.nova.preview(entry.path); setToast(result.mode === 'text' ? `Preview ready: ${entry.name}` : result.message); } catch (error) { setToast(error.message); } }
-async function openPath(directory, push = true, label = null) { try { const entries = await window.nova.list(directory); if (push && state.currentPath) { state.history.push(state.currentPath); state.future = []; } state.currentPath = directory; state.entries = entries; state.selected = null; state.location = label || 'custom'; renderBreadcrumbs(); renderFiles(); $('view-title').textContent = label || directory.split(/[\\/]/).filter(Boolean).pop() || 'Home'; $('view-eyebrow').textContent = label === 'Nova Vault' ? 'SOVEREIGN STORAGE' : 'LOCAL FILES'; $('item-count').textContent = `${entries.length} ${entries.length === 1 ? 'item' : 'items'}`; $('status-text').textContent = 'Ready'; } catch (error) { setToast(error.message); } }
-async function goLocation(location) { if (location === 'home') return openPath(state.homePath, true, 'Home'); if (location === 'vault') { $('vault-panel').scrollIntoView(); return openPath(await window.nova.ensureVault(), true, 'Nova Vault'); } if (locations[location]) return openPath(locations[location], true, location[0].toUpperCase() + location.slice(1)); setToast('This location is not available on the local machine.'); }
-
-async function refreshVault() {
-  const status = await window.nova.vault.status();
-  $('vault-pill').textContent = !status.initialized ? 'NEW' : status.unlocked ? 'UNLOCKED' : 'LOCKED';
-  $('vault-primary').textContent = status.initialized ? 'Unlock' : 'Initialize';
-  $('vault-chain').textContent = status.chain || '—';
-  const list = $('vault-records');
+function node(tag, value, cls) {
+  const item = document.createElement(tag);
+  if (value !== undefined) item.textContent = value;
+  if (cls) item.className = cls;
+  return item;
+}
+function btn(label, fn, className = 'secondary') {
+  const item = node('button', label, className);
+  item.type = 'button';
+  item.disabled = busy;
+  item.onclick = fn;
+  return item;
+}
+function size(n) {
+  if (n < 1024) return n + ' B';
+  return (n < 1048576 ? n / 1024 : n / 1048576).toFixed(1) + (n < 1048576 ? ' KB' : ' MB');
+}
+function renderItems(items, epoch) {
+  if (epoch !== lockEpoch || !status.unlocked) return;
+  const list = $('vault-items');
   list.replaceChildren();
-  if (!status.unlocked) {
-    const item = document.createElement('li');
-    item.textContent = status.initialized ? `${status.records} sealed records. Unlock to read names.` : 'No vault yet.';
-    list.append(item);
-    return status;
+  show('empty', items.length === 0);
+  for (const item of items) {
+    const entry = node('li');
+    const description = node('div', undefined, 'item-main');
+    if (item.corrupt) {
+      description.append(node('strong', 'A protected item could not be read.'));
+      description.append(node('small', 'It was not changed.'));
+    } else {
+      description.append(node('strong', item.title));
+      description.append(node('small', (item.type === 'file' ? 'File' : 'Note') + ' · ' + size(item.size)));
+      if (item.type === 'file') {
+        const save = btn('Save a copy', () => action(async () => {
+          const result = await api.saveCopy(item.id);
+          if (!result.canceled) message('Saved an unencrypted copy to the location you chose. The protected copy remains in your vault.');
+        }));
+        save.setAttribute('aria-label', 'Save a copy of ' + item.title);
+        entry.append(description, save);
+      } else {
+        const open = btn('Read note', () => action(async () => {
+          const captured = lockEpoch;
+          const note = await api.readNote(item.id);
+          if (captured !== lockEpoch || !status.unlocked) return;
+          clearNote();
+          text('note-heading', note.title);
+          text('note-reader', note.text);
+          show('note-reader', true);
+          show('note-editor', false);
+          show('note-save', false);
+          $('note-dialog').showModal();
+          $('note-close').focus();
+        }));
+        open.setAttribute('aria-label', 'Read note ' + item.title);
+        entry.append(description, open);
+      }
+    }
+    if (!entry.firstChild) entry.append(description);
+    list.append(entry);
   }
-  const records = await window.nova.vault.list();
-  if (!records.length) {
-    const item = document.createElement('li');
-    item.textContent = 'No sealed notes yet.';
-    list.append(item);
-    return status;
-  }
-  records.forEach((record) => {
-    const item = document.createElement('li');
-    item.textContent = record.corrupt ? 'Unreadable ciphertext' : `${record.id} · ${record.size} B`;
-    list.append(item);
-  });
-  return status;
 }
-async function doSearch(query) { if (!query.trim()) return openPath(state.currentPath, false); $('status-text').textContent = 'Searching local workspace…'; const entries = await window.nova.search(query); state.entries = entries; state.searchMode = true; renderFiles(); $('view-eyebrow').textContent = 'SEARCH RESULTS'; $('view-title').textContent = query; $('item-count').textContent = `${entries.length} matches`; $('status-text').textContent = 'Search complete'; }
+async function refresh() {
+  const epoch = lockEpoch;
+  const next = await api.status();
+  if (epoch !== lockEpoch) return;
+  status = next;
+  applyState();
+  if (next.unlocked) renderItems(await api.items(), epoch);
+}
 
-async function init() { const home = await window.nova.home(); state.homePath = home.path; state.currentPath = home.path; $('machine-name').textContent = home.name.toUpperCase(); locations.desktop = `${home.path}\\Desktop`; locations.documents = `${home.path}\\Documents`; locations.downloads = `${home.path}\\Downloads`; locations.pictures = `${home.path}\\Pictures`; await openPath(home.path, false, 'Home'); await refreshVault(); }
-document.querySelectorAll('.nav-item, .quick-strip button').forEach((button) => button.addEventListener('click', () => goLocation(button.dataset.location)));
-$('back').onclick = () => { const previous = state.history.pop(); if (previous) { state.future.push(state.currentPath); openPath(previous, false); } };
-$('forward').onclick = () => { const next = state.future.pop(); if (next) { state.history.push(state.currentPath); openPath(next, false); } };
-$('up').onclick = () => { const parent = state.currentPath.split(/[\\/]/).slice(0, -1).join('\\') || state.homePath; openPath(parent); };
-$('refresh').onclick = () => openPath(state.currentPath, false);
-$('view-list').onclick = () => { state.view = 'list'; $('view-list').classList.add('selected'); $('view-grid').classList.remove('selected'); renderFiles(); };
-$('view-grid').onclick = () => { state.view = 'grid'; $('view-grid').classList.add('selected'); $('view-list').classList.remove('selected'); renderFiles(); };
-$('search').oninput = (event) => { clearTimeout(window.searchTimer); window.searchTimer = setTimeout(() => doSearch(event.target.value), 260); };
-$('search').onkeydown = (event) => { if (event.key === 'Escape') { event.target.value = ''; openPath(state.currentPath, false); } };
-$('choose-folder').onclick = async () => { const folder = await window.nova.chooseFolder(); if (folder) openPath(folder, true, folder.split(/[\\/]/).pop()); };
-$('new-folder').onclick = () => setToast('Folder creation stays outside the encrypted vault.');
-$('vault-gate').onsubmit = async (event) => {
+$('gate-form').onsubmit = (event) => {
   event.preventDefault();
-  const passphrase = $('vault-pass').value;
-  $('vault-pass').value = '';
-  try {
-    const current = await window.nova.vault.status();
-    await (current.initialized ? window.nova.vault.unlock(passphrase) : window.nova.vault.initialize(passphrase));
-    await refreshVault();
-    setToast(current.initialized ? 'Vault unlocked on this machine.' : 'Vault initialized. The key stays in the main process.');
-  } catch (error) { setToast(error.message); }
+  if (busy) return;
+  const pass = $('passphrase').value;
+  const confirmation = $('confirm').value;
+  const operation = mode;
+  return action(async () => {
+    if (operation === 'create' && pass !== confirmation) throw new Error('The passphrases don’t match.');
+    $('gate-form').reset();
+    if (operation === 'restore') {
+      const result = await api.restore(pass);
+      if (result.canceled) return;
+      await refresh();
+      message('Backup restored. Unlock it with your original passphrase.');
+    } else {
+      if (operation === 'create') await api.initialize(pass, confirmation);
+      else await api.unlock(pass);
+      await refresh();
+      if (status.unlocked) $('protect').focus();
+    }
+  }, 'gate-error');
 };
-$('vault-lock').onclick = async () => { await window.nova.vault.lock(); await refreshVault(); setToast('Vault locked. The key buffer was cleared.'); };
-async function sealNote(event) {
-  if (event) event.preventDefault();
-  const id = $('note-id').value.trim();
-  const data = $('note-body').value;
-  if (!id || !data) { $('note-id').focus(); return; }
+$('restore-mode').onclick = () => {
+  mode = mode === 'restore' ? 'create' : 'restore';
+  $('gate-form').reset();
+  message('');
+  show('gate-error', false);
+  applyState();
+  $('passphrase').focus();
+};
+$('lock').onclick = async () => {
+  try { await api.lock(); message('Vault locked.'); }
+  catch (error) { message(userError(error), true); }
+};
+$('protect').onclick = () => action(async () => {
+  const result = await api.protect();
+  if (result.canceled) return;
+  await refresh();
+  if (status.unlocked) message('Protected a copy. Your original file was not moved or deleted.');
+});
+$('backup').onclick = () => action(async () => {
+  const result = await api.backup();
+  if (!result.canceled) message('Encrypted backup saved. Keep a copy on another drive and keep your passphrase safe.');
+});
+$('capsula').onclick = () => action(async () => {
+  const result = await api.exportCapsula();
+  if (!result.canceled) message('CAPSULA export saved.');
+});
+$('new-note').onclick = () => {
+  clearNote();
+  text('note-heading', 'Write a private note');
+  show('note-reader', false);
+  show('note-editor', true);
+  show('note-save', true);
+  $('note-dialog').showModal();
+  $('note-title').focus();
+};
+$('note-close').onclick = clearNote;
+$('note-dialog').addEventListener('close', () => { $('note-form').reset(); text('note-reader', ''); show('note-error', false); });
+$('note-form').onsubmit = (event) => {
+  event.preventDefault();
+  return action(async () => {
+    await api.createNote($('note-title').value, $('note-body').value);
+    clearNote();
+    await refresh();
+    message('Encrypted note saved.');
+  }, 'note-error');
+};
+
+function renderBrowse() {
+  if (!browseState) return;
+  const filter = $('browse-filter').value.trim().toLocaleLowerCase();
+  const items = browseState.entries.filter((entry) => entry.name.toLocaleLowerCase().includes(filter));
+  text('browse-name', browseState.name);
+  $('browse-up').disabled = !browseState.parent;
+  text('browse-info', items.length + (items.length === 1 ? ' item' : ' items') +
+    (browseState.capped ? ' shown. This view is limited to the first 1,000 items.' : ''));
+  const list = $('browse-items');
+  list.replaceChildren();
+  for (const item of items) {
+    const row = node('li');
+    const name = node('div', undefined, 'item-main');
+    name.append(node('strong', item.name), node('small', item.folder ? 'Folder' : 'File'));
+    const control = btn(item.folder ? 'Open folder' : 'Show in folder', () => {
+      if (item.folder) browse(item.path);
+      else api.showFile(item.path).catch((error) => message(userError(error), true));
+    });
+    control.setAttribute('aria-label', (item.folder ? 'Open folder ' : 'Show in folder ') + item.name);
+    row.append(name, control);
+    list.append(row);
+  }
+}
+async function browse(path) {
+  const epoch = ++browseGeneration;
   try {
-    await window.nova.vault.write({ id, data, kind: 'text/plain' });
-    $('note-body').value = '';
-    await refreshVault();
-    setToast(`Sealed ${id}.`);
-  } catch (error) { setToast(error.message); }
+    const result = await api.browse(path);
+    if (epoch !== browseGeneration) return;
+    browseState = result;
+    $('browse-filter').value = '';
+    renderBrowse();
+  } catch (error) { if (epoch === browseGeneration) message(userError(error), true); }
 }
-$('note-form').onsubmit = sealNote;
-$('quick-note').onclick = () => { $('note-id').focus(); };
-$('focus-notes').onclick = () => $('note-id').focus();
-async function exportExit() {
-  try {
-    const result = await window.nova.vault.exportCapsule();
-    if (result.canceled) return;
-    setToast('Export to CAPSULA saved.');
-  } catch (error) { setToast(error.message); }
+function select(section) {
+  view = section;
+  message('');
+  show('vault', view === 'vault');
+  show('browse-panel', view === 'browse');
+  for (const item of ['vault', 'browse']) {
+    if (view === item) $('tab-' + item).setAttribute('aria-current', 'page');
+    else $('tab-' + item).removeAttribute('aria-current');
+  }
+  if (view === 'browse' && !browseState) api.home().then((home) => browse(home)).catch((error) => message(userError(error), true));
 }
-function sayGuarantee() {
-  const chain = ($('vault-chain').textContent || '').trim();
-  const pill = $('vault-pill').textContent || 'LOCKED';
-  const spoken = `${$('vault-statement').innerText} This vault is ${pill}. The chain hash is ${chain}.`;
-  if (!window.speechSynthesis) { setToast(spoken); return; }
-  window.speechSynthesis.cancel();
-  const utter = new SpeechSynthesisUtterance(spoken);
-  utter.rate = 1;
-  window.speechSynthesis.speak(utter);
-  setToast('Saying the guarantee.');
+$('tab-vault').onclick = () => select('vault');
+$('tab-browse').onclick = () => select('browse');
+$('browse-filter').oninput = renderBrowse;
+$('browse-up').onclick = () => { if (browseState?.parent) browse(browseState.parent); };
+$('browse-pick').onclick = () => action(async () => {
+  const folder = await api.pickFolder();
+  if (folder) await browse(folder);
+});
+
+if (!api) {
+  text('loading', 'Open NOVASVAULT as a desktop app to use the local vault.');
+  setBusy(true);
+  $('tab-browse').disabled = true;
+} else {
+  api.onLock(() => {
+    clearPrivateSurface();
+    if (view === 'vault') $('passphrase').focus();
+    message('Vault locked.');
+  });
+  refresh().catch((error) => { show('loading', false); message(userError(error), true); });
 }
-$('say-guarantee').onclick = sayGuarantee;
-$('vault-export').onclick = exportExit;
-$('quick-exit').onclick = exportExit;
-$('focus-exit').onclick = exportExit;
-document.addEventListener('keydown', (event) => { if ((event.ctrlKey || event.metaKey) && event.key.toLowerCase() === 'k') { event.preventDefault(); $('search').focus(); } });
-init().catch((error) => setToast(error.message));
