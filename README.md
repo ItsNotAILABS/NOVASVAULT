@@ -2,6 +2,18 @@
 
 A local desktop vault for private files and notes. No account or network connection is required. Start in the **Vault** tab, not the developer tools.
 
+## Get started without a terminal
+
+No public installer is available yet. Check [GitHub Releases](https://github.com/ItsNotAILABS/NOVASVAULT/releases) for future signed desktop builds.
+
+If you already have the **Windows x64 preview ZIP**:
+
+1. Choose **Extract All** and keep the extracted files together.
+2. Open `NOVASVAULT.exe` from the extracted folder. You don’t need Node.js or an account.
+3. Choose **Create vault** and try protecting a sample file. Use **Save encrypted backup** to test recovery before storing anything important.
+
+The preview is unsigned, and native Windows launch and file dialogs have not been verified. Use sample files only; don’t bypass an operating-system security warning. macOS and Linux are build targets, not certified downloads.
+
 ## Protect something
 
 1. Open NOVASVAULT and choose **Create vault**. Pick a unique passphrase, ideally four or more unrelated words, and keep it somewhere safe. NOVASVAULT cannot reset it.
